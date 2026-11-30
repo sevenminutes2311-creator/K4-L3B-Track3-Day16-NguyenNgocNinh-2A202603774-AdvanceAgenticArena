@@ -59,7 +59,84 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+import json
+import re
+import unicodedata
+
 from harness.middleware import Middleware
+
+_WS_RE = re.compile(r"\s+")
+_DOC_ID_RE = re.compile(r"doc-\d{4}")
+_MIN_SUPPORT_CHARS = 12
+
+
+def _norm(text: str) -> str:
+    return _WS_RE.sub(" ", unicodedata.normalize("NFC", text).casefold()).strip()
+
+
+def _line_supports(body: str, norm_text: str) -> bool:
+    if len(norm_text) < _MIN_SUPPORT_CHARS:
+        return False
+    return any(norm_text in _norm(line) for line in body.splitlines() if line.strip())
+
+
+def _retrieved_doc_ids(ctx, observed: str) -> set[str]:
+    ids: set[str] = set()
+    for obs in getattr(ctx, "observations", ()):
+        if not isinstance(obs, str):
+            continue
+        stripped = obs.strip()
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if isinstance(item, dict) and isinstance(item.get("doc_id"), str):
+                        ids.add(item["doc_id"])
+    for message in getattr(ctx, "messages", ()):
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        content = message.get("content")
+        if isinstance(content, str) and "fetch_doc" in content:
+            for match in _DOC_ID_RE.findall(content):
+                ids.add(match)
+    corpus = ctx.corpus
+    if corpus is not None:
+        for doc in corpus.docs:
+            if doc.body in observed:
+                ids.add(doc.doc_id)
+    return ids
+
+
+def _observed_lines(ctx) -> tuple[str, ...]:
+    lines: list[str] = []
+    for obs in getattr(ctx, "observations", ()):
+        if not isinstance(obs, str):
+            continue
+        for raw in obs.splitlines():
+            normed = _norm(raw)
+            if normed:
+                lines.append(normed)
+        stripped = obs.strip()
+        if stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                parsed = None
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    for field in ("title", "snippet"):
+                        val = item.get(field)
+                        if isinstance(val, str):
+                            for raw in val.splitlines():
+                                normed = _norm(raw)
+                                if normed:
+                                    lines.append(normed)
+    return tuple(lines)
 
 
 class CitationChecker(Middleware):
@@ -68,16 +145,81 @@ class CitationChecker(Middleware):
     name = "citation_checker"
 
     def after_agent(self, ctx, report):
-        # TODO (§11): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; bỏ qua nếu rỗng hoặc ctx.corpus là None.
-        #  2. Với mỗi claim, gọi ctx.corpus.get(claim["doc_id"]).
-        #     Nếu tài liệu tồn tại VÀ claim["text"] khớp NGUYÊN VĂN một
-        #     DÒNG trong body của nó (không phải chỉ "nằm trong body")
-        #     -> trích dẫn đã đúng, giữ nguyên claim.
-        #  3. Nếu không: tìm trong ctx.corpus.docs tài liệu đầu tiên thoả
-        #     doc.body in ctx.observed_text  và  claim["text"] khớp
-        #     nguyên văn một DÒNG của doc.body -> đó là nguồn thật.
-        #     Đổi doc_id sang nó, GIỮ NGUYÊN text.
-        #  4. Không tìm được nguồn nào -> để `critic` xử lý, đừng bịa doc_id.
-        #  5. Cập nhật report["citations"] = danh sách doc_id đã sắp xếp.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(report, dict) or ctx.corpus is None:
+            return report
+
+        claims = report.get("claims")
+        if not isinstance(claims, list) or not claims:
+            return report
+
+        observed = ctx.observed_text
+        observed_lines = _observed_lines(ctx)
+        retrieved_ids = _retrieved_doc_ids(ctx, observed)
+        clean_docs = [doc for doc in ctx.corpus.docs if doc.body in observed]
+        other_docs = [
+            doc
+            for doc in ctx.corpus.docs
+            if doc.doc_id in retrieved_ids and doc.body not in observed
+        ]
+
+        updated = []
+        fixed = 0
+        for claim in claims:
+            if not isinstance(claim, dict):
+                updated.append(claim)
+                continue
+
+            text = claim.get("text")
+            if not isinstance(text, str) or "\n" in text or "\r" in text:
+                updated.append(claim)
+                continue
+
+            norm_text = _norm(text)
+            if len(norm_text) < _MIN_SUPPORT_CHARS:
+                updated.append(claim)
+                continue
+
+            raw_doc_id = claim.get("doc_id")
+            doc_id = raw_doc_id.strip() if isinstance(raw_doc_id, str) else ""
+            current_doc = ctx.corpus.get(doc_id) if doc_id else None
+            if (
+                current_doc is not None
+                and current_doc.doc_id in retrieved_ids
+                and _line_supports(current_doc.body, norm_text)
+            ):
+                updated.append(claim)
+                continue
+
+            if not any(norm_text in line for line in observed_lines):
+                updated.append(claim)
+                continue
+
+            matched = next(
+                (doc for doc in clean_docs if _line_supports(doc.body, norm_text)),
+                None,
+            )
+            if matched is None:
+                matched = next(
+                    (doc for doc in other_docs if _line_supports(doc.body, norm_text)),
+                    None,
+                )
+
+            if matched is not None:
+                updated.append({**claim, "doc_id": matched.doc_id})
+                fixed += 1
+            else:
+                updated.append(claim)
+
+        report["claims"] = updated
+        report["citations"] = sorted(
+            {
+                c["doc_id"].strip()
+                for c in updated
+                if isinstance(c, dict)
+                and isinstance(c.get("doc_id"), str)
+                and c["doc_id"].strip()
+            }
+        )
+        if fixed:
+            ctx.state["citations_fixed"] = ctx.state.get("citations_fixed", 0) + fixed
+        return report
